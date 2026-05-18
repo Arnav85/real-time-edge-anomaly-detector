@@ -1,0 +1,120 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: anomaly-postgres
+    environment:
+      POSTGRES_DB: anomaly_detector
+      POSTGRES_USER: anomaly_user
+      POSTGRES_PASSWORD: dev_password_change_me
+      POSTGRES_INITDB_ARGS: "-c shared_buffers=256MB -c max_connections=200"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U anomaly_user -d anomaly_detector"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - anomaly-network
+
+  # Edge Service (Metric Collection + ML)
+  edge-service:
+    build:
+      context: ./edge
+      dockerfile: docker/Dockerfile
+    container_name: anomaly-edge
+    environment:
+      HOSTNAME: edge-local-dev
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DATABASE: anomaly_detector
+      PG_USER: anomaly_user
+      PG_PASSWORD: dev_password_change_me
+      AZURE_FUNCTION_URL: "http://localhost:9000/api/mock-anomaly"  # Local mock
+      AZURE_API_KEY: "dev-api-key"
+      LOG_LEVEL: DEBUG
+      EDGE_LOG_DIR: /app/logs
+      EDGE_METRIC_INTERVAL: "2"
+    volumes:
+      - ./edge:/app
+      - edge_logs:/app/logs
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - anomaly-network
+
+  # Dashboard Backend (FastAPI)
+  dashboard-backend:
+    build:
+      context: ./dashboard/backend
+      dockerfile: Dockerfile
+    container_name: anomaly-dashboard-api
+    environment:
+      HEARTBEAT_LOG: /edge_logs/heartbeat.log
+      PG_HOST: postgres
+      PG_PORT: 5432
+      PG_DATABASE: anomaly_detector
+      PG_USER: anomaly_user
+      PG_PASSWORD: dev_password_change_me
+      API_BASE_URL: http://localhost:8000
+      DASHBOARD_HOST: 0.0.0.0
+      DASHBOARD_PORT: 8000
+      LOG_LEVEL: DEBUG
+    ports:
+      - "8000:8000"
+    volumes:
+      - edge_logs:/edge_logs:ro
+      - ./dashboard/backend:/app
+    depends_on:
+      - postgres
+      - edge-service
+    networks:
+      - anomaly-network
+
+  # Dashboard Frontend (React + Vite)
+  dashboard-frontend:
+    build:
+      context: ./dashboard/frontend
+      dockerfile: Dockerfile
+      target: development
+    container_name: anomaly-dashboard-ui
+    environment:
+      VITE_API_BASE_URL: http://localhost:8000
+      VITE_WS_URL: ws://localhost:8000
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./dashboard/frontend/src:/app/src
+      - /app/node_modules
+    depends_on:
+      - dashboard-backend
+    networks:
+      - anomaly-network
+
+  # Mock Azure Function (for local testing)
+  mock-azure:
+    image: python:3.10-slim
+    container_name: anomaly-mock-azure
+    working_dir: /app
+    command: python -m http.server 9000 --bind 0.0.0.0 --directory /app
+    ports:
+      - "9000:9000"
+    volumes:
+      - ./cloud/mock_function.py:/app/index.py
+    networks:
+      - anomaly-network
+
+volumes:
+  postgres_data:
+  edge_logs:
+
+networks:
+  anomaly-network:
+    driver: bridge
